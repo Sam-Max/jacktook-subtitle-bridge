@@ -18,14 +18,17 @@ SRT = (
 
 
 @pytest.fixture(autouse=True)
-def clean_environment(monkeypatch):
+def clean_environment(monkeypatch, tmp_path):
     for key in (
         "DEEPL_API_KEY",
         "DEEPL_API_URL",
         "BRIDGE_TRANSLATE_TIMEOUT",
         "BRIDGE_MAX_SUBTITLE_BYTES",
+        "BRIDGE_CACHE_DIR",
+        "BRIDGE_CACHE_TTL_HOURS",
     ):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("BRIDGE_CACHE_DIR", str(tmp_path / "cache"))
 
 
 class FakeDeepLResponse:
@@ -151,3 +154,71 @@ def test_translate_srt_rejects_invalid_language_and_oversized_input(monkeypatch)
     with pytest.raises(BridgeError) as exc:
         translation.translate_srt(SRT, "es")
     assert (exc.value.status_code, exc.value.code) == (413, "subtitle_too_large")
+
+
+def test_translate_srt_caches_result_and_skips_deepl_on_repeat(monkeypatch):
+    monkeypatch.setenv("DEEPL_API_KEY", "deepl-secret")
+    calls = []
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        calls.append(json)
+        return FakeDeepLResponse(
+            200,
+            {"translations": [{"text": f"ES:{text}"} for text in json["text"]]},
+        )
+
+    monkeypatch.setattr(translation.requests, "post", fake_post)
+    first = translation.translate_srt(SRT, "es", "en")
+    second = translation.translate_srt(SRT, "es", "en")
+    assert first == second
+    assert len(calls) == 1
+
+    progress = []
+    cached = translation.translate_srt(
+        SRT,
+        "es",
+        "en",
+        on_progress=lambda percent, stage: progress.append((percent, stage)),
+    )
+    assert cached == first
+    assert len(calls) == 1
+    assert progress == [(100.0, "cached")]
+
+    translation.translate_srt(SRT, "fr", "en")
+    assert len(calls) == 2
+    translation.translate_srt(SRT, "es", None)
+    assert len(calls) == 3
+    assert translation.translate_srt(SRT, "es", None) == translation.translate_srt(
+        SRT, "es", None
+    )
+    assert len(calls) == 3
+
+
+def test_translation_cache_entry_expires_with_ttl(monkeypatch):
+    import os
+    import time
+
+    monkeypatch.setenv("DEEPL_API_KEY", "deepl-secret")
+    monkeypatch.setenv("BRIDGE_CACHE_TTL_HOURS", "1")
+    calls = []
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        calls.append(json)
+        return FakeDeepLResponse(
+            200,
+            {"translations": [{"text": f"ES:{text}"} for text in json["text"]]},
+        )
+
+    monkeypatch.setattr(translation.requests, "post", fake_post)
+    translation.translate_srt(SRT, "es", "en")
+    assert len(calls) == 1
+
+    settings = translation.get_settings()
+    key = translation._translation_cache_key(
+        SRT, translation._normalize_target_language("es"), "EN"
+    )
+    path = translation._translation_cache_path(settings, key)
+    stale = time.time() - 4000
+    os.utime(path, (stale, stale))
+    translation.translate_srt(SRT, "es", "en")
+    assert len(calls) == 2

@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import os
 import re
+import tempfile
+import time
+from contextlib import suppress
 from typing import Any, Callable, Iterator
 
 import requests
@@ -134,6 +140,62 @@ def _call_deepl(
     return results
 
 
+def _translation_cache_path(settings: Settings, key: str) -> str:
+    return os.path.join(settings.cache_dir, "translations", f"{key}.json")
+
+
+def _translation_cache_key(subtitle: str, target: str, source: str | None) -> str:
+    text_hash = hashlib.sha256(subtitle.encode("utf-8")).hexdigest()
+    material = f"v1|{target}|{source or ''}|{text_hash}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _read_translation_cache(settings: Settings, key: str) -> str | None:
+    path = _translation_cache_path(settings, key)
+    try:
+        age_seconds = time.time() - os.path.getmtime(path)
+    except OSError:
+        return None
+    if age_seconds > settings.cache_ttl_hours * 3600:
+        with suppress(OSError):
+            os.remove(path)
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    subtitle = data.get("subtitle")
+    if not isinstance(subtitle, str) or not subtitle.strip():
+        return None
+    if len(subtitle.encode("utf-8")) > settings.max_subtitle_bytes:
+        return None
+    return subtitle
+
+
+def _write_translation_cache(settings: Settings, key: str, subtitle: str) -> None:
+    path = _translation_cache_path(settings, key)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    temp_path: str | None = None
+    try:
+        file_descriptor, temp_path = tempfile.mkstemp(
+            prefix=f".{key}.", dir=directory
+        )
+        with os.fdopen(file_descriptor, "w", encoding="utf-8") as handle:
+            json.dump({"subtitle": subtitle}, handle)
+        os.replace(temp_path, path)
+        temp_path = None
+    except OSError as error:
+        log.warning("translation cache write skipped (%s)", type(error).__name__)
+    finally:
+        if temp_path is not None:
+            with suppress(OSError):
+                os.remove(temp_path)
+
+
 def translate_srt(
     subtitle: str,
     target_language: str,
@@ -151,6 +213,15 @@ def translate_srt(
 
     target = _normalize_target_language(target_language)
     source = _normalize_source_language(source_language)
+    cache_key = _translation_cache_key(subtitle, target, source)
+    cached = _read_translation_cache(settings, cache_key)
+    if cached is not None:
+        if on_progress is not None:
+            try:
+                on_progress(100.0, "cached")
+            except Exception:
+                pass
+        return cached
     cues = parse_srt(subtitle)
     translations = [str(cue["text"]) for cue in cues]
     pending = [
@@ -177,6 +248,7 @@ def translate_srt(
     result = build_srt(cues, translations)
     if len(result.encode("utf-8")) > settings.max_subtitle_bytes:
         raise BridgeError(413, "subtitle_too_large")
+    _write_translation_cache(settings, cache_key, result)
     if on_progress is not None:
         try:
             on_progress(100.0, "done")
