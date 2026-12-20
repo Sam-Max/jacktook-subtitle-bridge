@@ -534,3 +534,46 @@ def test_delete_cached_subtitle_requires_token_when_configured(monkeypatch, clie
         ).status_code
         == 200
     )
+
+
+def test_lookup_endpoint_reports_cache_miss_and_hit(monkeypatch, client):
+    assert client.post("/lookup", json={"url": "https://example.com/v.mkv"}).json() == {
+        "cached": False
+    }
+    monkeypatch.setattr(
+        main_module.media,
+        "lookup_cached_subtitle",
+        lambda url, **kwargs: {
+            "cache_id": "a" * 64,
+            "subtitle": "1\n00:00:00,000 --> 00:00:01,000\nHi\n",
+            "language": "eng",
+        },
+    )
+    response = client.post(
+        "/lookup",
+        json={
+            "url": "https://secret.example/v.mkv?token=TOPSECRET99",
+            "video_hash": "h",
+            "filename": "Movie.mkv",
+            "size": 10,
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["cached"] is True
+    assert body["language"] == "eng"
+    assert body["subtitle"].startswith("1\n00:00:00,000")
+    assert "TOPSECRET99" not in json.dumps(body)
+
+
+def test_lookup_requires_token_when_configured(monkeypatch, client):
+    monkeypatch.setenv("BRIDGE_TOKEN", "lookup-token")
+    assert client.post("/lookup", json={"url": "https://example.com/v.mkv"}).status_code == 401
+    assert (
+        client.post(
+            "/lookup",
+            json={"url": "https://example.com/v.mkv"},
+            headers={"Authorization": "Bearer lookup-token"},
+        ).status_code
+        == 200
+    )

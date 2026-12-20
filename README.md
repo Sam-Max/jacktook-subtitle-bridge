@@ -26,11 +26,12 @@ recent tasks, persisted in SQLite.
 | `GET` | `/api/subtitles/{id}/download` | Download one cached subtitle as `.srt` |
 | `DELETE` | `/api/subtitles/{id}` | Delete one cached subtitle (token required when configured) |
 | `GET` | `/health` | Liveness and capability check (`ffmpeg`, `ffprobe`, `translation`) |
+| `POST` | `/lookup` | Fast path: return a cached extracted subtitle for the media hints without running ffprobe/ffmpeg: `{"url", optional "video_hash", "filename", "size"}` → `{"cached": false}` or `{"cached": true, "subtitle", "language"}` |
 | `POST` | `/probe` | List subtitle tracks: `{"url": "..."}` → `{"tracks": [...]}` |
 | `POST` | `/extract` | Extract one track to SRT: `{"url", "track_index", "format": "srt", optional hints}` → `{"subtitle", "language"}` |
 | `POST` | `/translate` | Translate SRT cues: `{"subtitle", "target_language", optional "source_language"}` → `{"subtitle"}` |
 
-When `BRIDGE_TOKEN` is set, `/probe`, `/extract`, `/translate`,
+When `BRIDGE_TOKEN` is set, `/lookup`, `/probe`, `/extract`, `/translate`,
 `/api/settings` (read/write/reset) and the destructive dashboard actions
 (`DELETE /api/jobs`, `DELETE /api/subtitles/{id}`) require
 `Authorization: Bearer <token>`. The read-only dashboard endpoints (`/`,
@@ -112,6 +113,9 @@ timecodes, blank-line structure and HTML-like tags (`<i>`, etc.).
   `zh` to `ZH-HANS` for DeepL.
 - Without a key `/translate` returns `503 {"error": "translation_not_configured"}`;
   the addon's `auto` mode then falls back to its local DeepL settings.
+- Translations are cached in `/data/cache/translations` keyed by target/source
+  language and the SRT content hash, using the cache TTL; repeated requests for
+  the same subtitle return the cached SRT without calling DeepL again.
 
 ## Configuration
 
@@ -136,10 +140,15 @@ timecodes, blank-line structure and HTML-like tags (`<i>`, etc.).
 | `BRIDGE_LOG_LEVEL` | `INFO` | Log level |
 | `BRIDGE_FFMPEG_BIN` / `BRIDGE_FFPROBE_BIN` | `ffmpeg` / `ffprobe` | Binary names or paths |
 
-The extracted subtitle cache, the SQLite task history (`bridge.db`) and the
-runtime settings overrides (`settings.json`) live in the named Docker volume
-`bridge-cache` (mounted at `/data`). Delete the volume to clear the cache, job
-history and settings overrides. `settings.json` stores the DeepL API key in
+The extracted subtitle cache (`cache/subtitles` plus its media index in
+`cache/subtitles-index`), the translation cache (`cache/translations`), the
+SQLite task history (`bridge.db`) and the runtime settings overrides
+(`settings.json`) live in the named Docker volume `bridge-cache` (mounted at
+`/data`). Delete the volume to clear the caches, job history and settings
+overrides. `POST /lookup` uses the media index to return a cached extracted
+subtitle (keyed by `video_hash`/`filename`/`size`, falling back to the URL)
+without running `ffprobe` or `ffmpeg`; entries cached before the index existed
+are indexed on their next `/extract` cache hit. `settings.json` stores the DeepL API key in
 plain text when configured from the UI, so keep the volume private; the
 `/api/settings` response only reports whether a key is configured.
 

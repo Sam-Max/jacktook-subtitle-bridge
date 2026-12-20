@@ -193,6 +193,14 @@ class SettingsUpdate(BaseModel):
         return candidate
 
 
+class LookupRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    url: str = Field(min_length=1)
+    video_hash: str | None = None
+    filename: str | None = None
+    size: int | None = Field(default=None, strict=True)
+
+
 class TranslateRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     subtitle: str = Field(min_length=1)
@@ -431,6 +439,26 @@ def subtitle_download_endpoint(cache_id: str) -> Response:
         media_type="text/plain; charset=utf-8",
         headers={"Content-Disposition": disposition},
     )
+
+
+@app.post("/lookup")
+def lookup_endpoint(
+    request: LookupRequest,
+    _: None = Depends(require_auth),
+) -> dict[str, Any]:
+    cached = media.lookup_cached_subtitle(
+        request.url,
+        video_hash=request.video_hash,
+        filename=request.filename,
+        size=request.size,
+    )
+    if cached is None:
+        return {"cached": False}
+    return {
+        "cached": True,
+        "subtitle": cached["subtitle"],
+        "language": cached["language"],
+    }
 
 
 @app.post("/probe")

@@ -560,3 +560,78 @@ def test_cache_hit_refreshes_missing_subtitle_filename(monkeypatch, tmp_path):
     )
     assert result["language"] == "eng"
     assert media.list_cached_subtitles()[0]["filename"] == "Show.S01E02.srt"
+
+
+def test_lookup_cached_subtitle_uses_media_index(monkeypatch, tmp_path):
+    monkeypatch.setenv("BRIDGE_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(
+        media,
+        "_probe_media_info",
+        lambda url, settings: (
+            [{"index": 0, "language": "eng", "codec": "subrip", "text": True}],
+            10.0,
+        ),
+    )
+    monkeypatch.setattr(
+        media,
+        "_run_ffmpeg_capture",
+        lambda *args, **kwargs: b"1\n00:00:00,000 --> 00:00:01,000\nHi\n",
+    )
+    url = "https://debrid.example/v.mkv?token=old"
+    result = media.extract_subtitle(
+        url,
+        0,
+        video_hash="hash-lookup",
+        filename="Movie.mkv",
+        size=42,
+    )
+    assert result["language"] == "eng"
+    looked_up = media.lookup_cached_subtitle(
+        "https://debrid.example/v.mkv?token=new",
+        video_hash="hash-lookup",
+        filename="Movie.mkv",
+        size=42,
+    )
+    assert looked_up is not None
+    assert looked_up["subtitle"] == result["subtitle"]
+    assert looked_up["language"] == "eng"
+
+    assert (
+        media.lookup_cached_subtitle(url, video_hash="other-hash", filename="Movie.mkv", size=42)
+        is None
+    )
+
+    assert media.delete_cached_subtitle(looked_up["cache_id"]) is True
+    assert (
+        media.lookup_cached_subtitle(
+            url, video_hash="hash-lookup", filename="Movie.mkv", size=42
+        )
+        is None
+    )
+
+
+def test_lookup_cached_subtitle_falls_back_to_url_identity_and_skips_expired(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("BRIDGE_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("BRIDGE_CACHE_TTL_HOURS", "1")
+    settings = media.get_settings()
+    url = "https://debrid.example/url-only/v.mkv?token=abc"
+    media_key = media._media_identity_hash(url, None, None, None)
+    cache_id = "e" * 64
+    media._write_cache(
+        settings,
+        cache_id,
+        {
+            "subtitle": "1\n00:00:00,000 --> 00:00:01,000\nURL\n",
+            "language": "eng",
+            "media_key": media_key,
+        },
+    )
+    media._update_index(settings, media_key, cache_id, 0, "eng")
+    found = media.lookup_cached_subtitle(url)
+    assert found is not None and found["language"] == "eng"
+
+    base, path = media._cache_paths(settings, cache_id)
+    os.utime(path, (time.time() - 7200, time.time() - 7200))
+    assert media.lookup_cached_subtitle(url) is None

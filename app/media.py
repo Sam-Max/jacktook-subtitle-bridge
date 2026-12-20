@@ -10,6 +10,7 @@ import re
 import select
 import subprocess
 import tempfile
+import threading
 import time
 from contextlib import suppress
 from typing import Any, Callable
@@ -47,6 +48,7 @@ BITMAP_SUBTITLE_CODECS = frozenset(
 )
 PROBE_STDOUT_LIMIT = 2 * 1024 * 1024
 STDERR_LIMIT = 256 * 1024
+_index_lock = threading.Lock()
 
 ProgressCallback = Callable[[float | None, str], None]
 
@@ -404,9 +406,8 @@ def probe_media(url: str) -> list[dict[str, Any]]:
     return _probe_validated(safe_url, settings)
 
 
-def _cache_key(
+def _cache_identity(
     url: str,
-    track_index: int,
     video_hash: str | None,
     filename: str | None,
     size: int | None,
@@ -418,11 +419,122 @@ def _cache_key(
         hints["filename"] = str(filename)
     if size is not None:
         hints["size"] = str(size)
-    identity = (
-        json.dumps(hints, sort_keys=True, separators=(",", ":")) if hints else url
-    )
+    return json.dumps(hints, sort_keys=True, separators=(",", ":")) if hints else url
+
+
+def _media_identity_hash(
+    url: str,
+    video_hash: str | None,
+    filename: str | None,
+    size: int | None,
+) -> str:
+    identity = _cache_identity(url, video_hash, filename, size)
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def _cache_key(
+    url: str,
+    track_index: int,
+    video_hash: str | None,
+    filename: str | None,
+    size: int | None,
+) -> str:
+    identity = _cache_identity(url, video_hash, filename, size)
     material = f"{identity}|track:{track_index}|format:srt"
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _index_path(settings: Settings, media_key: str) -> str:
+    return os.path.join(settings.cache_dir, "subtitles-index", f"{media_key}.json")
+
+
+def _read_index(settings: Settings, media_key: str) -> list[dict[str, Any]]:
+    try:
+        with open(_index_path(settings, media_key), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return []
+    return [entry for entry in entries if isinstance(entry, dict)]
+
+
+def _write_index(
+    settings: Settings, media_key: str, entries: list[dict[str, Any]]
+) -> None:
+    path = _index_path(settings, media_key)
+    if not entries:
+        with suppress(OSError):
+            os.remove(path)
+        return
+    directory = os.path.dirname(path)
+    temp_path: str | None = None
+    try:
+        os.makedirs(directory, exist_ok=True)
+        file_descriptor, temp_path = tempfile.mkstemp(
+            prefix=f".{media_key}.", dir=directory
+        )
+        with os.fdopen(file_descriptor, "w", encoding="utf-8") as handle:
+            json.dump({"entries": entries}, handle)
+        os.replace(temp_path, path)
+        temp_path = None
+    except OSError as error:
+        log.warning("subtitle index write skipped (%s)", type(error).__name__)
+    finally:
+        if temp_path is not None:
+            with suppress(OSError):
+                os.remove(temp_path)
+
+
+def _update_index(
+    settings: Settings,
+    media_key: str,
+    cache_id: str,
+    track_index: int | None,
+    language: str,
+) -> None:
+    with _index_lock:
+        entries = [
+            entry
+            for entry in _read_index(settings, media_key)
+            if entry.get("cache_id") != cache_id
+        ]
+        entries.insert(
+            0,
+            {
+                "cache_id": cache_id,
+                "track_index": track_index,
+                "language": language,
+                "updated": time.time(),
+            },
+        )
+        _write_index(settings, media_key, entries[:20])
+
+
+def lookup_cached_subtitle(
+    url: str,
+    video_hash: str | None = None,
+    filename: str | None = None,
+    size: int | None = None,
+) -> dict[str, Any] | None:
+    """Return a live cached extracted subtitle for the media identity, if any."""
+    settings = get_settings()
+    safe_url = validate_media_url(url, settings.allow_private_urls)
+    media_key = _media_identity_hash(safe_url, video_hash, filename, size)
+    for meta in _read_index(settings, media_key):
+        cache_id = meta.get("cache_id")
+        if not _is_cache_id(cache_id):
+            continue
+        entry = _read_cache(settings, cache_id)
+        if entry is None:
+            continue
+        return {
+            "cache_id": cache_id,
+            "subtitle": entry["subtitle"],
+            "language": entry["language"],
+        }
+    return None
 
 
 def _cache_paths(settings: Settings, key: str) -> tuple[str, str]:
@@ -453,6 +565,9 @@ def _read_cache_entry(path: str, settings: Settings) -> dict[str, Any] | None:
     track_index = data.get("track_index")
     if isinstance(track_index, int) and not isinstance(track_index, bool):
         entry["track_index"] = track_index
+    media_key = data.get("media_key")
+    if _is_cache_id(media_key):
+        entry["media_key"] = media_key
     return entry
 
 
@@ -491,6 +606,8 @@ def _cache_metadata(
         metadata["track_index"] = entry["track_index"]
     if entry.get("filename"):
         metadata["filename"] = entry["filename"]
+    if entry.get("media_key"):
+        metadata["media_key"] = entry["media_key"]
     return metadata
 
 
@@ -543,13 +660,23 @@ def delete_cached_subtitle(cache_id: str) -> bool:
         return False
     settings = get_settings()
     _, path = _cache_paths(settings, cache_id)
+    entry = _read_cache_entry(path, settings)
     try:
         os.remove(path)
-        return True
     except FileNotFoundError:
         return False
     except OSError:
         raise BridgeError(500, "subtitle_delete_failed") from None
+    media_key = entry.get("media_key") if entry is not None else None
+    if isinstance(media_key, str) and _is_cache_id(media_key):
+        with _index_lock:
+            remaining = [
+                item
+                for item in _read_index(settings, media_key)
+                if item.get("cache_id") != cache_id
+            ]
+            _write_index(settings, media_key, remaining)
+    return True
 
 
 def get_cached_subtitle(cache_id: str) -> dict[str, Any] | None:
@@ -646,6 +773,7 @@ def extract_subtitle(
         raise BridgeError(422, "invalid_track_index")
 
     _report(on_progress, 0.0, "checking-cache")
+    media_key = _media_identity_hash(safe_url, video_hash, filename, size)
     key = _cache_key(safe_url, track_index, video_hash, filename, size)
     display_filename = subtitle_filename(
         filename, safe_url, title=title, season=season, episode=episode
@@ -656,6 +784,14 @@ def extract_subtitle(
             refreshed = _cache_metadata(key, cached)
             refreshed["filename"] = display_filename
             _write_cache(settings, key, refreshed)
+            cached = refreshed
+        _update_index(
+            settings,
+            media_key,
+            key,
+            cached.get("track_index", track_index),
+            cached["language"],
+        )
         _report(on_progress, 100.0, "done")
         return {"subtitle": cached["subtitle"], "language": cached["language"]}
 
@@ -723,9 +859,11 @@ def extract_subtitle(
         "subtitle": result["subtitle"],
         "language": result["language"],
         "track_index": track_index,
+        "media_key": media_key,
     }
     if display_filename:
         cache_entry["filename"] = display_filename
     _write_cache(settings, key, cache_entry)
+    _update_index(settings, media_key, key, track_index, result["language"])
     _report(on_progress, 100.0, "done")
     return result
