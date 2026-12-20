@@ -1,0 +1,32 @@
+services:
+  subtitle-bridge:
+    build:
+      context: .
+      target: production
+    image: jacktook-subtitle-bridge:latest
+    container_name: jacktook-subtitle-bridge
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${BRIDGE_PORT:-8765}:8765"
+    environment:
+      BRIDGE_TOKEN: ${BRIDGE_TOKEN:-}
+      DEEPL_API_KEY: ${DEEPL_API_KEY:-}
+      DEEPL_API_URL: ${DEEPL_API_URL:-https://api-free.deepl.com/v2/translate}
+      BRIDGE_ALLOW_PRIVATE_URLS: ${BRIDGE_ALLOW_PRIVATE_URLS:-true}
+      BRIDGE_PROBE_TIMEOUT: ${BRIDGE_PROBE_TIMEOUT:-10}
+      BRIDGE_EXTRACT_TIMEOUT: ${BRIDGE_EXTRACT_TIMEOUT:-180}
+      BRIDGE_TRANSLATE_TIMEOUT: ${BRIDGE_TRANSLATE_TIMEOUT:-20}
+      BRIDGE_CACHE_TTL_HOURS: ${BRIDGE_CACHE_TTL_HOURS:-168}
+      BRIDGE_DB_PATH: ${BRIDGE_DB_PATH:-/data/bridge.db}
+      BRIDGE_JOB_HISTORY_LIMIT: ${BRIDGE_JOB_HISTORY_LIMIT:-100}
+      BRIDGE_MAX_SUBTITLE_BYTES: ${BRIDGE_MAX_SUBTITLE_BYTES:-10485760}
+      BRIDGE_MAX_REQUEST_BYTES: ${BRIDGE_MAX_REQUEST_BYTES:-12582912}
+      BRIDGE_LOG_LEVEL: ${BRIDGE_LOG_LEVEL:-INFO}
+    volumes:
+      - bridge-cache:/data
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  bridge-cache:

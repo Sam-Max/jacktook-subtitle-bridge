@@ -1,0 +1,13 @@
+.git
+.gitignore
+.env
+.env.*
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+data
+odd
+README.md
+web/node_modules
+web/dist
